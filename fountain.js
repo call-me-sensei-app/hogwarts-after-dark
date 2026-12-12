@@ -48,6 +48,9 @@ export function fountain({THREE:T,scene,materials,circle,updates},x,z,west){
     float lightA=(floor(atan(fountainP.x,fountainP.z)/gap)+.5)*gap;
     vec3 lamp=vec3(${(R+.228).toFixed(3)}*sin(lightA),${(H+.353).toFixed(3)},${(R+.228).toFixed(3)}*cos(lightA));
     float falloff=length(fountainP-lamp);
+    float axisD=length(fountainP-vec3(0.,${west?'5.15':'4.22'},0.));
+    totalEmissiveRadiance+=vec3(.49,.335,.187)*diffuseColor.rgb/(.42+axisD*axisD);
+    totalEmissiveRadiance+=vec3(.03,.038,.05)*diffuseColor.rgb*(.6+mineral);
     totalEmissiveRadiance+=vec3(1.,.491,.13)*exp(-falloff*4.83)*(.67+.59*mineral);
    `)
   }
@@ -137,38 +140,90 @@ export function fountain({THREE:T,scene,materials,circle,updates},x,z,west){
    put(leaf,new T.TubeGeometry(new T.CatmullRomCurve3(stem),length,.012,4))
   }
  }
+ // Rings are sampled at equal flight times rather than equal arc length.
+ // With constant discharge, the stream's area varies inversely with speed.
+ const skyLight=scene.children.find(l=>l.isHemisphereLight)
+ const light={value:new T.Color(.34,.49,.66)}
  const jet=new T.ShaderMaterial({
-  transparent:true,depthWrite:false,side:T.DoubleSide,uniforms:{clock:t},
-  vertexShader:`varying vec2 tex;varying vec3 eye,n;
+  transparent:true,depthWrite:false,uniforms:{clock:t,skylight:light},
+  vertexShader:`attribute vec4 travel; attribute vec3 sideways;
+    varying vec3 world,n; varying vec4 wave;
+    uniform float clock;
     void main(){
-     tex=uv;n=normalMatrix*normal;
-     vec4 p=modelViewMatrix*vec4(position,1.);
-     eye=-p.xyz;
-     gl_Position=projectionMatrix*p;
+     float u=travel.x, phase=travel.y-clock, a=uv.y*6.2831853;
+     float s=sin(phase*47.+sin(phase*22.)),c=cos(phase*79.+s);
+     float tear=smoothstep(.17,.97,u);
+     float neck=.46*s+.27*c+.27*sin(phase*137.+.7*s);
+     float r=travel.z*(1.+(.06+tear*.64)*neck+.079*sin(3.*a+phase*31.));
+     vec3 jitter=sideways*(.013*s+.018*cos(phase*26.))
+                +vec3(.007*c,.013*sin(phase*37.),.006*s);
+     vec3 pt=position+normal*r+jitter*tear;
+     wave=vec4(phase,a,u,neck);
+     n=normal;
+     world=(modelMatrix*vec4(pt,1.)).xyz;
+     gl_Position=projectionMatrix*viewMatrix*vec4(world,1.);
     }`,
-  fragmentShader:`varying vec2 tex;varying vec3 eye,n; uniform float clock;
+  fragmentShader:`varying vec3 world,n; varying vec4 wave;
+   uniform vec3 skylight;
    void main(){
-    float u=tex.x-.81*clock;
-    float a=tex.y*6.283;
-    float gloss=sin(a*3.+u*47.)*.25+.17*cos(2.*a-121.*u)+.58;
-    float fres=pow(1.-abs(dot(normalize(n),normalize(eye))),2.);
-    float glitter=pow(gloss,6.);
-    vec3 c=vec3(.079,.241,.29)+vec3(.26,.55,.58)*fres+glitter*vec3(2.,2.13,1.92);
-    gl_FragColor=vec4(c,.37+.46*fres+.1*gloss);
+    float t=wave.x, a=wave.y, u=wave.z;
+    float grain=sin(3.*a+t*97.+1.64*cos(t*68.));
+    float gloss=cos(t*154.+grain*2.+2.*a);
+    float rib=cos(a*5.+t*22.+.7*grain);
+    vec3 eye=normalize(cameraPosition-world);
+    vec3 facet=normalize(cross(dFdx(world),dFdy(world)));
+    vec3 normal=normalize(mix(n,facet,.12+.27*u)+vec3(grain,rib,gloss)*(.075+.135*u));
+    float facing=clamp(dot(eye,normal),0.,1.);
+    vec3 ray=reflect(-eye,normal);
+    float f=.0204+.9796*pow(1.-facing,5.);
+    float foam=smoothstep(.51,1.,u)*smoothstep(-.44,.86,grain*.61+gloss*.5-wave.w*.5);
+    float sky=smoothstep(.06,.69,ray.y);
+    float window=pow(max(.0,1.-abs(ray.y-.32)),8.)*pow(.5+.5*ray.x,3.);
+    float glint=pow(max(dot(ray,normalize(vec3(-.77,.31,-.61))),0.),40.);
+    float sparkle=smoothstep(.74,1.,.58*gloss+.42*grain);
+    vec3 tint=skylight*(.051+.23*sky+.49*foam+.35*f+.85*sparkle);
+    tint+=vec3(1.,.89,.7)*window*(.11+.56*f);
+    tint+=skylight*glint*(1.+f);
+    float lead=sin(12.*atan(ray.x,ray.z)+.16*grain);
+    float pane=smoothstep(.45,.97,lead)*smoothstep(-.14,.21,ray.y)*(1.-smoothstep(.52,.91,ray.y));
+    tint+=vec3(.8,.79,.73)*pane*(.37+.45*f+.32*gloss);
+    float coverage=.34+.33*(1.-facing)+.20*foam+.24*sparkle+.11*gloss;
+    coverage*=1.-smoothstep(.66,1.,u)*smoothstep(.12,.74,-wave.w);
+    gl_FragColor=vec4(tint,clamp(coverage,0.,.88));
    }`
  })
  const particles=[],falls=[]
  function flow(a,r,y,dr,dy,vy){
-  const path=new T.QuadraticBezierCurve3(v(r,y,a),v(r+dr*.5,y+vy*.5,a),v(r+dr,y-dy,a))
-  put(jet,new T.TubeGeometry(path,25,.033,7))
   const seconds=Math.sqrt((dy+vy)/4.905)
-  falls.push({a,r,y,dr,dy,vy,seconds})
-  for(let j=0;j<55;j++)particles.push([falls.length-1,rand(),.25+rand(),rand()*tau,j>=24])
+  const phase=rand()*7, radius=(y>3?.026:.032)*(.95+.19*rand())
+  const speed=Math.hypot(dr,vy)
+  const g=new T.BufferGeometry(),points=[],normals=[],uv=[],travel=[],across=[],idx=[]
+  const slices=64,sides=10
+  const side=v(1,0,a+PI*.5)
+  for(let i=0;i<=slices;i++){
+   const u=i/slices,vertical=vy-2*(dy+vy)*u
+   const center=v(r+dr*u,y+vy*u-(dy+vy)*u*u,a)
+   const axis=v(-vertical,dr,a).normalize()
+   const rad=radius*Math.sqrt(speed/Math.hypot(dr,vertical))
+   for(let k=0;k<=sides;k++){
+    const b=tau*k/sides
+    points.push(...center);across.push(...side)
+    normals.push(...side.clone().multiplyScalar(cos(b)).addScaledVector(axis,sin(b)))
+    travel.push(u,seconds*u+phase,rad,0);uv.push(u,k/sides)
+    const p=i*(sides+1)+k,q=p+sides+1
+    if(i<slices&&k<sides)idx.push(p,p+1,q,q,p+1,q+1)
+   }
+  }
+  for(const [name,values,size] of [['position',points,3],['normal',normals,3],['uv',uv,2],['travel',travel,4],['sideways',across,3]])
+    g.setAttribute(name,new T.Float32BufferAttribute(values,size))
+  g.setIndex(idx);put(jet,g)
+  falls.push({a,r,y,dr,dy,vy,seconds,phase})
+  for(let j=0;j<111;j++)particles.push([falls.length-1,rand(),.27+rand()**2*.92,rand()*tau,j>=61])
  }
  for(let j=0;j<N;j++){
   const a=j*tau/N
-  flow(a,lower+.192,lip-.084,(west?2.91:2.31)-lower-.192,lip-.084-H,west?2.34:1.43)
-  if(!west)flow(a,.88,3.69,.432,3.69-lip,1.27)
+  flow(a,lower+.192,lip-.084,(west?2.91:2.31)-lower-.192,lip-.084-H,(west?2.34:1.43)*(.88+rand()*.23))
+  if(!west)flow(a,.88,3.69,.432,3.69-lip,1.27*(.91+rand()*.18))
  }
  for(const [mat,parts] of batch){
   const mesh=new T.Mesh(mergeGeometries(parts),mat)
@@ -178,100 +233,198 @@ export function fountain({THREE:T,scene,materials,circle,updates},x,z,west){
  pool(T,root,t,R,H,N,west?2.91:2.31)
  if(!west)pool(T,root,t,1.51,lip+.013,N,1.312,false)
  const drops=new T.BufferGeometry()
- const pos=new T.BufferAttribute(new Float32Array(particles.length*3),3)
- drops.setAttribute('position',pos)
+ const pos=new T.BufferAttribute(new Float32Array(particles.length*3),3).setUsage(T.DynamicDrawUsage)
+ const weight=new T.BufferAttribute(new Float32Array(particles.length),1).setUsage(T.DynamicDrawUsage)
+ drops.setAttribute('position',pos);drops.setAttribute('weight',weight)
  const spray=new T.Points(drops,new T.ShaderMaterial({
-  transparent:true,depthWrite:false,blending:T.AdditiveBlending,uniforms:{clock:t},
-  vertexShader:`varying float spark;uniform float clock;
+  transparent:true,depthWrite:false,uniforms:{clock:t,skylight:light},
+  vertexShader:`attribute float weight; varying float spark,size;uniform float clock;
    void main(){
     vec4 p=modelViewMatrix*vec4(position,1.);
-    spark=.11+.75*pow(.5+.5*sin(float(gl_VertexID)*4.73+clock*17.),3.);
-    gl_PointSize=clamp((7.+spark*14.)/max(.35,-p.z),1.,14.);
+    size=weight;
+    spark=pow(.5+.5*sin(float(gl_VertexID)*4.73+clock*18.),5.);
+    gl_PointSize=clamp(projectionMatrix[1][1]*(4.+size*8.)/max(.35,-p.z),1.,11.);
     gl_Position=projectionMatrix*p;
    }`,
-  fragmentShader:`varying float spark;
+  fragmentShader:`varying float spark,size;uniform vec3 skylight;
    void main(){
-    float a=1.-smoothstep(.04,.49,length(gl_PointCoord-.5));
-    gl_FragColor=vec4(vec3(.91,1.29,1.43),a*spark);
+    vec2 xy=(gl_PointCoord-.5)*vec2(1.33,1.);
+    float a=1.-smoothstep(.08,.5,length(xy));
+    gl_FragColor=vec4(skylight*(.45+spark*1.29),a*size*(.74+.23*spark));
    }`
  }))
- spray.frustumCulled=false;root.add(spray)
+ spray.renderOrder=2;spray.frustumCulled=false;root.add(spray)
  updates.push((clock,dt,camera)=>{
   t.value=clock
+  if(skyLight)light.value.copy(skyLight.color).multiplyScalar(skyLight.intensity)
   const near=root.position.distanceTo(camera.position)
   root.visible=near<320;spray.visible=near<54
   if(!spray.visible)return
   particles.forEach(([j,seed,size,dir,splash],i)=>{
-   const {a,r,y,dr,dy,vy,seconds}=falls[j]
-   const duration=splash?.34*size:seconds
-   const q=(clock/duration+seed)%1
+   const {a,r,y,dr,dy,vy,seconds,phase}=falls[j]
+   const duration=splash?.11+.21*size:seconds
+   const q=((clock-phase)/duration+seed+60)%1
    const u=splash?1:q
-   const drift=splash?q*size*.34:q*q*.104*size
+   const drift=splash?.034+q*size*.27:q*q*(.032+.086*size)
    const rad=r+dr*u
    const h=y+vy*u-(dy+vy)*u*u+(splash?4.905*duration*duration*q*(1-q):drift*sin(dir))
    pos.setXYZ(i,rad*sin(a)+drift*cos(dir),h,rad*cos(a)+drift*sin(dir))
+   weight.setX(i,size*(splash?Math.min(1,5*(1-q)):Math.min(1,2.35*q*q)))
   })
-  pos.needsUpdate=true
+  pos.needsUpdate=weight.needsUpdate=true
  })
 }
 
-// Distort the reflected court in the moving normals of the impact rings.
 function pool(T,root,t,r,y,n,landing,mirror=true){
+ // Shared microstructure for entrained air, the bed of the basin and the
+ // capillary waves. Mip levels suppress crawling highlights at grazing angles.
+ const noise=new Uint8Array(128*128*4)
+ let seed=1723+n
+ for(let i=0;i<noise.length;i++)noise[i]=(seed=(Math.imul(seed,1664525)+1013904223)>>>0)>>>24
+ const field=new T.DataTexture(noise,128,128)
+ field.wrapS=field.wrapT=T.RepeatWrapping
+ field.magFilter=T.LinearFilter;field.minFilter=T.LinearMipmapLinearFilter
+ field.generateMipmaps=true;field.needsUpdate=true
+ const rings=`
+   uniform float clock;
+   varying vec2 tile;
+   varying vec3 world;
+   const float sector=${(2*Math.PI/n).toFixed(8)};
+   const float impact=${landing.toFixed(5)};
+   const float radius=${r.toFixed(5)};
+   const float column=${mirror?'1.07':'.46'};
+   vec2 radial(float a){return vec2(sin(a),cos(a));}
+   float angleAt(vec2 p){return floor(atan(p.x,p.y)/sector+.5)*sector;}
+   // The first two components give metres of height per metre of surface,
+   // the third is the displaced height. Each stream drives a slightly
+   // different pair of damped waves at sqrt(g*k) angular frequencies.
+   vec3 packet(vec2 p,float a,vec2 resolved){
+     vec2 d=p-impact*radial(a);
+     float l=length(d);
+     float seed=dot(radial(a),vec2(13.74,25.2));
+     vec2 k=vec2(27.8,52.7);
+     vec2 phase=k*l-vec2(16.514,22.737)*clock+seed
+                +.64*sin(vec2(2.3,1.96)*clock+vec2(a,seed));
+     float rate=.75+.25*cos(clock*4.2+seed-3.*l);
+     vec2 amp=vec2(.0045,.00167)*exp(-vec2(1.97,3.28)*l)*resolved*rate;
+     float mask=smoothstep(.018,.119,l);
+     float slope=dot(amp,k*cos(phase))*mask;
+     return vec3(d*(slope/max(.001,l)),dot(amp,sin(phase))*mask);
+   }
+ `
  const shader={
-  uniforms:{tDiffuse:{value:null},color:{value:null},textureMatrix:{value:new T.Matrix4()},enabled:{value:0},clock:t},
-  vertexShader:`uniform mat4 textureMatrix; varying vec4 proj; varying vec2 tile; varying vec3 world;
+  uniforms:{tDiffuse:{value:null},color:{value:null},textureMatrix:{value:new T.Matrix4()},enabled:{value:0},clock:t,grain:{value:null}},
+  vertexShader:rings+`
   void main(){
    tile=vec2(position.x,-position.y);
-   proj=textureMatrix*vec4(position,1.);
-   world=(modelMatrix*vec4(position,1.)).xyz;
+   float a=angleAt(tile);
+   vec2 d=tile-radial(a)*impact;
+   float l=length(d);
+   float depth=packet(tile,a,vec2(1.,.42)).z;
+   // The jet pushes down a small cavity, lifting a broken lip around it.
+   float crown=l-.098+.009*sin(clock*11.+dot(d,vec2(41.,58.)));
+   depth+=.017*exp(-680.*crown*crown)-.017*exp(-390.*l*l);
+   depth*=smoothstep(.0,.047,radius-length(tile));
+   world=(modelMatrix*vec4(position.xy,depth,1.)).xyz;
    gl_Position=projectionMatrix*viewMatrix*vec4(world,1.);
   }`,
-  fragmentShader:`uniform sampler2D tDiffuse; uniform float enabled,clock;
-  varying vec4 proj; varying vec2 tile; varying vec3 world;
+  fragmentShader:rings+`
+  uniform sampler2D tDiffuse,grain;
+  uniform mat4 textureMatrix;
+  uniform float enabled;
+  vec4 detail(vec2 p){return texture2D(grain,(p+.5)/128.)-.5;}
   void main(){
-   const float sector=${(2*Math.PI/n).toFixed(6)};
-   float a=floor(atan(tile.x,tile.y)/sector+.5)*sector;
-   vec2 d=tile-${landing.toFixed(4)}*vec2(sin(a),cos(a));
+   float a=angleAt(tile);
+   vec2 d=tile-impact*radial(a);
    float dist=length(d);
-   vec2 w=sin(tile*12.+cos(tile.yx*7.+clock*1.89)+clock*1.56);
-   float phase=dist*42.-clock*12.+.61*w.x;
-   vec2 slope=d/max(.001,dist)*cos(phase)*.143*exp(-dist*2.25)+w*.033;
-   slope+=.025*cos(tile.yx*23.+w*1.3-clock*2.1);
-   vec3 normal=normalize(vec3(slope.x,1.,slope.y));
+   float rim=radius-length(tile),shore=min(rim,length(tile)-column);
+   float footprint=max(length(dFdx(tile)),length(dFdy(tile)));
+   vec2 resolved=1.-smoothstep(vec2(.036,.019),vec2(.12,.066),vec2(footprint));
+   vec2 slope=packet(tile,a,resolved).xy;
+   slope+=packet(tile,a+sector,resolved).xy+packet(tile,a-sector,resolved).xy;
+   vec2 advance=d/max(.065,dist);
+   float boil=1.-smoothstep(.055,.28,dist);
+   vec4 swell=detail(tile*5.5+clock*vec2(.39,-.81));
+   vec4 curl=detail(tile*15.8+swell.rg*.79-clock*vec2(1.72,.56));
+   vec4 bubbles=detail(tile*57.+curl.gb*1.7+vec2(3.1,4.2)*clock);
+   vec4 fizz=detail(tile*139.+swell.gb*3.2-advance*1.28-clock*vec2(4.2,7.3));
+   slope+=swell.rg*.059+curl.ba*.046+bubbles.rg*.026;
+   slope+=boil*(curl.rg*.27+bubbles.ba*.32+fizz.rg*.19);
+   slope+=advance*boil*.22*sin(36.*dist-1.8+curl.r);
+   slope*=smoothstep(.0,.068,shore);
+   vec3 normal=normalize(vec3(-slope.x,1.,-slope.y));
    vec3 eye=normalize(cameraPosition-world);
    vec3 ray=reflect(-eye,normal);
-   float f=pow(clamp(1.-dot(eye,normal),0.,1.),3.);
-   vec3 reflected=vec3(.19,.33,.46)*(.47+.53*ray.y);
-   if(enabled>.0)reflected=texture2D(tDiffuse,clamp(proj.xy/max(.001,proj.w)+slope*.091,.002,.998)).rgb;
-   float caustic=pow(1.-abs(sin(w.x+w.y+cos(phase)*.07)),6.);
-   vec3 c=vec3(.014,.089,.104)*(.64+.63*caustic);
-   c*=.37+.63*smoothstep(.0,.28,${r.toFixed(3)}-length(tile));
-   c=mix(c,reflected,.31+.58*f);
-   c+=vec3(.51,.83,.92)*exp(-dist*10.)*(.97+.67*sin(phase));
-   vec3 lamp=normalize(vec3(-tile.x,4.,-tile.y));
-   c+=vec3(2.,1.61,.89)*pow(max(dot(ray,lamp),0.),113.);
-   c+=vec3(.88,1.17,1.41)*pow(max(dot(ray,normalize(vec3(.7,.42,-.5))),0.),137.);
-   gl_FragColor=vec4(c,1.);
+   float f=.0204+.9796*pow(clamp(1.-dot(eye,normal),0.,1.),5.);
+   vec3 reflected=vec3(.027,.039,.051)*(.48+.52*ray.y);
+   if(enabled>0.){
+     // Project the perturbed reflection ray through the same camera matrix
+     // as the court. Lower rays hit close masonry and distort less.
+     float run=mix(.77,4.83,smoothstep(.02,.63,ray.y));
+     vec4 hit=textureMatrix*vec4(tile.x+ray.x*run,-tile.y-ray.z*run,ray.y*run,1.);
+     vec2 uv=hit.xy/max(.001,hit.w);
+     vec2 edge=min(uv,1.-uv);
+     float visible=smoothstep(.0,.025,min(edge.x,edge.y));
+     vec2 feather=vec2(.00048,.0013)*(1.+boil*2.);
+     vec3 col=texture2D(tDiffuse,uv).rgb*.56;
+     col+=.22*(texture2D(tDiffuse,uv-feather).rgb+texture2D(tDiffuse,uv+feather).rgb);
+     reflected=mix(reflected,col*vec3(.87,.92,.96),enabled*visible);
+   }
+   // Refract into a dark stone bed. Truncate the path at the cistern
+   // wall and use the path length for wavelength-dependent absorption.
+   vec3 inside=refract(-eye,normal,1./1.333);
+   float path=min(${mirror?'.42':'.135'}/max(.63,-inside.y),max(0.,shore)*1.73+.038);
+   vec2 bed=tile+path*inside.xz;
+   vec4 rock=detail(bed*9.1);
+   float patina=.83+.44*rock.r+.35*detail(bed*34.2).b;
+   float penumbra=smoothstep(.0,.33,shore);
+   vec3 floorLight=vec3(.042,.050,.052)*patina*(.20+.80*penumbra);
+   float lampAngle=(floor(atan(tile.x,tile.y)/sector)+.5)*sector;
+   float nearLamp=length(tile-(radius+.228)*radial(lampAngle));
+   floorLight+=vec3(.113,.066,.027)*exp(-3.9*nearLamp)*patina;
+   vec3 transmission=exp(-path*vec3(2.89,1.57,1.24));
+   vec3 bedLight=mix(vec3(.006,.022,.024),floorLight,transmission);
+   vec3 c=mix(bedLight,reflected,f);
+   // Thin, discontinuous rafts of bubbles only at the turbulent impact.
+   float fleck=.16*swell.b+.14*curl.r+.08*bubbles.b;
+   float froth=(1.-smoothstep(.056,.212,dist+fleck))*smoothstep(.014,.094,dist+.036*curl.a);
+   float air=smoothstep(.14,.84,froth+.75*bubbles.a+.76*fizz.g)*boil;
+   vec3 foam=vec3(.158,.194,.211)*(.77+.58*fizz.a+.37*bubbles.b);
+   c=mix(c,foam,min(.84,air*.8+.12*boil));
+   gl_FragColor=vec4(max(c,vec3(.0004)),1.);
   }`
  }
- const shape=new T.CircleGeometry(r+.013,96)
- const water=mirror?new Reflector(shape,{textureWidth:512,textureHeight:512,multisample:0,clipBias:.0001,shader}):new T.Mesh(shape,new T.ShaderMaterial(shader))
+ // Concentrate vertices around the splash ring. Leave only a few spans
+ // across the quiet water underneath the bowls.
+ const shape=new T.RingGeometry(mirror?1.016:.32,r+.013,n*24,28)
+ const p=shape.attributes.position
+ for(let j=0;j<=28;j++){
+   const dr=(j-14)/14,limit=dr<0?landing-(mirror?1.016:.32):r+.013-landing
+   const rad=landing+.14*dr+(limit-.14)*dr**3
+   for(let i=0;i<=n*24;i++){
+     const index=j*(n*24+1)+i,theta=i*Math.PI*2/(n*24)
+     p.setXY(index,rad*Math.cos(theta),rad*Math.sin(theta))
+   }
+ }
+ const resolution=mirror?640:288
+ const water=new Reflector(shape,{textureWidth:resolution,textureHeight:resolution,multisample:0,clipBias:.0001,shader})
  water.rotation.x=-Math.PI*.5;water.position.y=y;root.add(water)
  water.material.uniforms.clock=t
- if(!mirror)return
+ water.material.uniforms.grain.value=field
  const render=water.onBeforeRender, lastView=new T.Matrix4()
  let lastTime=-1
  water.onBeforeRender=function(renderer,scene,camera,...args){
   const enabled=water.material.uniforms.enabled
   enabled.value=0
-  if(camera.position.y<=y+root.position.y||camera.position.distanceTo(root.position)>19)return
-  if(!lastView.equals(camera.matrixWorld)||Math.abs(t.value-lastTime)>.09){
+  const dist=camera.position.distanceTo(root.position),range=mirror?19:9
+  if(camera.position.y<=y+root.position.y||dist>range)return
+  if(!lastView.equals(camera.matrixWorld)||Math.abs(t.value-lastTime)>.039){
    const hidden=[]
    scene.traverse(o=>{if(o.isReflector&&o!==this&&o.visible){hidden.push(o);o.visible=false}})
    try{render.call(this,renderer,scene,camera,...args)}
    finally{for(const o of hidden)o.visible=true}
    lastView.copy(camera.matrixWorld);lastTime=t.value
   }
-  enabled.value=1
+  enabled.value=1-T.MathUtils.smoothstep(dist,range*.81,range)
  }
 }
